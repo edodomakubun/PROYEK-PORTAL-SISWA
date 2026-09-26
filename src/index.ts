@@ -1,8 +1,10 @@
 import { Hono } from 'hono';
-import { AuditLog, Env, HonoVariables, MasterClass, OnlineUser, PriorityStudent, Student, StudentClassHistory, StudentDocument, StudentMutation, User } from './types';
+import { AuditLog, Env, HonoVariables, MasterClass, OnlineUser, PriorityStudent, Student, StudentAttendance, StudentClassHistory, StudentDocument, StudentMutation, Subject, TeacherSubjectAssignment, User } from './types';
 import { authMiddleware, getClientIp, getCurrentUser, getUserAgent, logAudit, loginUser, loginUserBySso, logoutUser, updateActiveSession, hashPin } from './auth';
-import { renderAuditLogPage, renderDashboardPage, renderImportPage, renderLayout, renderLoginPage, renderStudentDetailPage, renderStudentListPage, renderSetupAccountsPage, renderAdminSettingsPage, renderPrintCardsPage, renderForgotPasswordPage, renderPriorityStudentsPage, renderMutationsPage, renderPromotionPage, renderGraduatedStudentsPage, renderGraduatedStudentDetailPage, renderDocumentReviewPage, renderDocumentSubmissionsPage, renderHomeroomManagementPage, renderGuidePage, renderErrorPage, renderSKMutasiPrintPage } from './views/templates';
+import { renderAuditLogPage, renderDashboardPage, renderImportPage, renderLayout, renderLoginPage, renderStudentDetailPage, renderStudentListPage, renderSetupAccountsPage, renderAdminSettingsPage, renderPrintCardsPage, renderForgotPasswordPage, renderPriorityStudentsPage, renderMutationsPage, renderPromotionPage, renderGraduatedStudentsPage, renderGraduatedStudentDetailPage, renderDocumentReviewPage, renderDocumentSubmissionsPage, renderHomeroomManagementPage, renderGuidePage, renderErrorPage, renderSKMutasiPrintPage, renderAttendancePage } from './views/templates';
 import { getDefaultSKMutasiArrayBuffer } from './sk-template-default';
+import { generateAttendanceExcel } from './attendance-excel';
+import { DEFAULT_ATTENDANCE_XLSX_B64 } from './attendance-template-default';
 import * as XLSX from 'xlsx';
 import PizZip from 'pizzip/js/index.js';
 
@@ -4903,6 +4905,925 @@ app.get('/document-submissions', async (c) => {
     classes,
     { currentPage: page, totalPages, totalItems: total }
   ));
+});
+
+// ----------------------------------------------------
+// SISTEM ABSENSI SISWA & MANAJEMEN GURU MAPEL (QR CODE)
+// ----------------------------------------------------
+
+// 1. GET /attendance - Halaman Utama Absensi (Admin & Guru)
+app.get('/attendance', async (c) => {
+  const user = c.get('user');
+  if (user.role === 'siswa') {
+    return c.html(renderErrorPage(403, 'Akses Ditolak', 'Halaman Absensi Siswa hanya dapat diakses oleh Guru dan Administrator.', undefined, user), 403);
+  }
+
+  const db = c.env.DB;
+  const flash = c.req.query('flash') || '';
+
+  // Fetch unique classes list
+  const classesRes = await db.prepare("SELECT DISTINCT class_name FROM students WHERE class_name IS NOT NULL AND class_name != '' AND (status IS NULL OR status = 'active') ORDER BY class_name ASC").all<{ class_name: string }>();
+  const classesList = (classesRes.results || []).map(r => r.class_name);
+
+  // Fetch all active subjects
+  const subjectsRes = await db.prepare("SELECT * FROM subjects ORDER BY id ASC").all<Subject>();
+  const subjects = subjectsRes.results || [];
+
+  // Determine user's assignments
+  const homeroomClass = user.homeroom_class || null;
+  const isHomeroomTeacher = !!homeroomClass;
+
+  const assignedRes = await db.prepare(`
+    SELECT tsa.*, s.name as subject_name, s.code as subject_code
+    FROM teacher_subject_assignments tsa
+    JOIN subjects s ON tsa.subject_id = s.id
+    WHERE tsa.teacher_id = ?
+  `).bind(user.id).all<any>();
+  const userAssignments = assignedRes.results || [];
+
+  const assignedClasses = Array.from(new Set<string>(userAssignments.map(a => a.class_name)));
+  const assignedSubjectIds = new Set<number>(userAssignments.map(a => a.subject_id));
+  const assignedSubjects = subjects.filter(s => assignedSubjectIds.has(s.id));
+
+  // If Admin: fetch all teachers and assignments for management tab
+  let teachersList: any[] = [];
+  let allAssignments: TeacherSubjectAssignment[] = [];
+  if (user.role === 'admin') {
+    const tRes = await db.prepare(`
+      SELECT u.id, t.full_name
+      FROM users u
+      LEFT JOIN teacher_profiles t ON u.id = t.user_id
+      WHERE u.role IN ('teacher', 'guru')
+      ORDER BY t.full_name ASC, u.id ASC
+    `).all<any>();
+    teachersList = tRes.results || [];
+
+    const aRes = await db.prepare(`
+      SELECT tsa.*, t.full_name as teacher_name, s.name as subject_name, s.code as subject_code
+      FROM teacher_subject_assignments tsa
+      LEFT JOIN teacher_profiles t ON tsa.teacher_id = t.user_id
+      JOIN subjects s ON tsa.subject_id = s.id
+      ORDER BY tsa.id DESC
+    `).all<any>();
+    allAssignments = aRes.results || [];
+  }
+
+  const content = renderAttendancePage(
+    user,
+    classesList,
+    subjects,
+    assignedClasses,
+    assignedSubjects,
+    isHomeroomTeacher,
+    homeroomClass,
+    teachersList,
+    allAssignments,
+    flash
+  );
+
+  return c.html(renderLayout('Absensi Siswa (QR)', user, content, 'attendance'));
+});
+
+// 2. POST /api/attendance/scan - Catat Absensi Siswa via Scan QR / Manual dengan Validasi Backend Lengkap
+app.post('/api/attendance/scan', async (c) => {
+  const user = c.get('user');
+  if (!user || user.role === 'siswa') {
+    return c.json({ success: false, message: 'Akses Ditolak: Hanya Guru dan Admin yang dapat mencatat absensi.' }, 403);
+  }
+
+  const db = c.env.DB;
+  const ip = getClientIp(c);
+  const ua = getUserAgent(c);
+
+  let body: any;
+  try {
+    body = await c.req.json();
+  } catch (e) {
+    return c.json({ success: false, message: 'Format data payload tidak valid.' }, 400);
+  }
+
+  const studentId = parseInt(body.student_id, 10);
+  const targetClass = String(body.class_name || '').trim();
+  const subjectId = body.subject_id ? parseInt(body.subject_id, 10) : null;
+  const dateStr = String(body.date || '').trim() || new Date().toISOString().split('T')[0];
+  const status = ['hadir', 'sakit', 'izin', 'alpa'].includes(body.status) ? body.status : 'hadir';
+  const note = body.note ? String(body.note).trim() : null;
+
+  if (isNaN(studentId) || studentId <= 0) {
+    return c.json({ success: false, message: 'ID Siswa tidak valid.' }, 400);
+  }
+
+  if (!targetClass) {
+    return c.json({ success: false, message: 'Silakan pilih target kelas absensi.' }, 400);
+  }
+
+  try {
+    // 1. Validasi Keberadaan Siswa & Status Aktif
+    const student = await db.prepare(`
+      SELECT id, name, class_name, status, nisn, nipd, photo_url 
+      FROM students 
+      WHERE id = ?
+    `).bind(studentId).first<Student>();
+
+    if (!student) {
+      return c.json({ success: false, message: `Data siswa dengan ID ${studentId} tidak ditemukan dalam database.` }, 404);
+    }
+
+    const studentStatus = student.status || 'inactive';
+    if (studentStatus !== 'active') {
+      const statusMap: Record<string, string> = {
+        'pindah_sekolah': 'Pindah Sekolah (Mutasi Keluar)',
+        'tidak_bersekolah': 'Tidak Bersekolah / Drop Out',
+        'mutation_pending': 'Menunggu Persetujuan Mutasi',
+        'graduated': 'Sudah Lulus'
+      };
+      const ketStatus = statusMap[studentStatus] || studentStatus;
+      return c.json({ 
+        success: false, 
+        message: `Validasi Ditolak: Siswa "${student.name}" tidak dapat diabsen karena berstatus "${ketStatus}".` 
+      }, 400);
+    }
+
+    // 2. Validasi Kecocokan Kelas Siswa
+    if (student.class_name !== targetClass) {
+      return c.json({ 
+        success: false, 
+        message: `Validasi Kelas Gagal: Siswa "${student.name}" terdaftar di Kelas "${student.class_name}", bukan Kelas "${targetClass}".` 
+      }, 400);
+    }
+
+    // 3. Validasi Otoritas Pengajar (Guru Kelas vs Guru Mata Pelajaran)
+    if (user.role !== 'admin') {
+      if (subjectId) {
+        // Mode Guru Mata Pelajaran: cek apakah guru ditugaskan mengajar mapel ini di kelas ini
+        const assignment = await db.prepare(`
+          SELECT id FROM teacher_subject_assignments 
+          WHERE teacher_id = ? AND subject_id = ? AND (class_name = ? OR class_name = 'SEMUA_KELAS')
+        `).bind(user.id, subjectId, targetClass).first();
+
+        if (!assignment) {
+          const subInfo = await db.prepare('SELECT name FROM subjects WHERE id = ?').bind(subjectId).first<{ name: string }>();
+          const subName = subInfo?.name || `ID ${subjectId}`;
+          return c.json({ 
+            success: false, 
+            message: `Akses Ditolak: Anda tidak memiliki penugasan untuk mengabsen mata pelajaran "${subName}" di Kelas "${targetClass}".` 
+          }, 403);
+        }
+      } else {
+        // Mode Guru Kelas (Absensi Umum Harian): cek apakah user adalah wali kelas targetClass
+        if (user.homeroom_class !== targetClass) {
+          return c.json({ 
+            success: false, 
+            message: `Akses Ditolak: Anda adalah Wali Kelas "${user.homeroom_class || 'Belum Ditentukan'}", tidak dapat melakukan absensi umum untuk Kelas "${targetClass}".` 
+          }, 403);
+        }
+      }
+    }
+
+    // 4. Cek apakah sudah ada rekaman absensi siswa pada tanggal & mapel ini
+    let existingAttendance: any = null;
+    if (subjectId) {
+      existingAttendance = await db.prepare(`
+        SELECT id, status, recorded_at FROM student_attendances 
+        WHERE student_id = ? AND date = ? AND subject_id = ?
+      `).bind(studentId, dateStr, subjectId).first();
+    } else {
+      existingAttendance = await db.prepare(`
+        SELECT id, status, recorded_at FROM student_attendances 
+        WHERE student_id = ? AND date = ? AND subject_id IS NULL
+      `).bind(studentId, dateStr).first();
+    }
+
+    let isUpdate = false;
+    let attendanceId = 0;
+
+    if (existingAttendance) {
+      isUpdate = true;
+      attendanceId = existingAttendance.id;
+      await db.prepare(`
+        UPDATE student_attendances 
+        SET status = ?, note = ?, recorded_by = ?, recorded_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+      `).bind(status, note, user.id, attendanceId).run();
+    } else {
+      const insRes = await db.prepare(`
+        INSERT INTO student_attendances (student_id, class_name, subject_id, date, status, note, recorded_by)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).bind(studentId, targetClass, subjectId, dateStr, status, note, user.id).run();
+      attendanceId = Number(insRes.meta?.last_row_id || 0);
+    }
+
+    // Fetch Subject Name for response
+    let subjectName = null;
+    if (subjectId) {
+      const sRow = await db.prepare('SELECT name FROM subjects WHERE id = ?').bind(subjectId).first<{ name: string }>();
+      subjectName = sRow?.name || null;
+    }
+
+    await logAudit(db, {
+      userId: user.id,
+      userName: user.full_name || user.username,
+      userRole: user.role,
+      action: isUpdate ? 'STUDENT_ATTENDANCE_UPDATED' : 'STUDENT_ATTENDANCE_RECORDED',
+      status: 'SUCCESS',
+      ipAddress: ip,
+      userAgent: ua,
+      details: `Absensi ${status.toUpperCase()} siswa "${student.name}" (ID ${studentId}) - Kelas ${targetClass}${subjectName ? ` - Mapel: ${subjectName}` : ' (Absensi Guru Kelas)'}`
+    });
+
+    return c.json({
+      success: true,
+      is_update: isUpdate,
+      message: `Absensi ${student.name} berhasil dicatat sebagai "${status.toUpperCase()}".`,
+      student: {
+        id: student.id,
+        name: student.name,
+        class_name: student.class_name,
+        nisn: student.nisn,
+        photo_url: student.photo_url
+      },
+      attendance: {
+        id: attendanceId,
+        student_id: studentId,
+        class_name: targetClass,
+        subject_id: subjectId,
+        subject_name: subjectName,
+        date: dateStr,
+        status: status,
+        recorded_by: user.id
+      }
+    });
+  } catch (err: any) {
+    console.error('Attendance scan error:', err);
+    return c.json({ success: false, message: 'Gagal mencatat absensi: ' + (err?.message || err) }, 500);
+  }
+});
+
+// 3. GET /api/attendance/class-students - Ambil seluruh siswa aktif di kelas dengan status (default 'hadir')
+app.get('/api/attendance/class-students', async (c) => {
+  const user = c.get('user');
+  if (!user || user.role === 'siswa') {
+    return c.json({ success: false, message: 'Akses Ditolak.' }, 403);
+  }
+
+  const db = c.env.DB;
+  const className = c.req.query('class_name') || '';
+  const subjectIdParam = c.req.query('subject_id') || '';
+  const dateStr = c.req.query('date') || new Date().toISOString().split('T')[0];
+  const subjectId = subjectIdParam ? parseInt(subjectIdParam, 10) : null;
+
+  if (!className) {
+    return c.json({ success: false, message: 'Nama kelas wajib ditentukan.' }, 400);
+  }
+
+  // Hak Akses Guru
+  if (user.role !== 'admin') {
+    let isAllowed = false;
+    if (user.homeroom_class === className) {
+      isAllowed = true;
+    } else if (subjectId) {
+      const assignment = await db.prepare(`
+        SELECT id FROM teacher_subject_assignments 
+        WHERE teacher_id = ? AND subject_id = ? AND (class_name = ? OR class_name = 'SEMUA_KELAS')
+      `).bind(user.id, subjectId, className).first();
+      if (assignment) isAllowed = true;
+    }
+
+    if (!isAllowed) {
+      return c.json({ success: false, message: `Akses Ditolak: Anda tidak memiliki akses ke Kelas ${className}.` }, 403);
+    }
+  }
+
+  const sql = `
+    SELECT 
+      s.id as student_id,
+      s.name as student_name,
+      s.nisn,
+      s.nipd,
+      s.gender,
+      s.photo_url,
+      s.class_name,
+      a.id as attendance_id,
+      COALESCE(a.status, 'hadir') as status,
+      a.note,
+      a.recorded_at,
+      a.recorded_by,
+      CASE WHEN a.id IS NOT NULL THEN 1 ELSE 0 END as is_saved
+    FROM students s
+    LEFT JOIN student_attendances a 
+      ON s.id = a.student_id 
+      AND a.date = ? 
+      AND (
+        (? IS NOT NULL AND a.subject_id = ?) 
+        OR (? IS NULL AND a.subject_id IS NULL)
+      )
+    WHERE s.class_name = ? 
+      AND (s.status IS NULL OR s.status = 'active')
+    ORDER BY s.name ASC
+  `;
+
+  const rows = await db.prepare(sql).bind(
+    dateStr,
+    subjectId,
+    subjectId,
+    subjectId,
+    className
+  ).all<any>();
+
+  return c.json({ success: true, data: rows.results || [] });
+});
+
+// 3B. POST /api/attendance/update-single - Simpan status 1 siswa secara instan (Auto-save)
+app.post('/api/attendance/update-single', async (c) => {
+  const user = c.get('user');
+  if (!user || user.role === 'siswa') {
+    return c.json({ success: false, message: 'Akses Ditolak.' }, 403);
+  }
+
+  const db = c.env.DB;
+  let body: any;
+  try {
+    body = await c.req.json();
+  } catch (e) {
+    return c.json({ success: false, message: 'Format payload tidak valid.' }, 400);
+  }
+
+  const studentId = parseInt(body.student_id, 10);
+  const targetClass = String(body.class_name || '').trim();
+  const subjectId = body.subject_id ? parseInt(body.subject_id, 10) : null;
+  const dateStr = String(body.date || '').trim() || new Date().toISOString().split('T')[0];
+  const status = ['hadir', 'sakit', 'izin', 'alpa'].includes(body.status) ? body.status : 'hadir';
+  const note = body.note ? String(body.note).trim() : null;
+
+  if (isNaN(studentId) || studentId <= 0 || !targetClass) {
+    return c.json({ success: false, message: 'Data absensi tidak lengkap.' }, 400);
+  }
+
+  // Hak Akses Guru
+  if (user.role !== 'admin') {
+    if (subjectId) {
+      const assignment = await db.prepare(`
+        SELECT id FROM teacher_subject_assignments 
+        WHERE teacher_id = ? AND subject_id = ? AND (class_name = ? OR class_name = 'SEMUA_KELAS')
+      `).bind(user.id, subjectId, targetClass).first();
+      if (!assignment) return c.json({ success: false, message: 'Akses Ditolak.' }, 403);
+    } else {
+      if (user.homeroom_class !== targetClass) return c.json({ success: false, message: 'Akses Ditolak.' }, 403);
+    }
+  }
+
+  let existing: any = null;
+  if (subjectId) {
+    existing = await db.prepare('SELECT id FROM student_attendances WHERE student_id = ? AND date = ? AND subject_id = ?').bind(studentId, dateStr, subjectId).first();
+  } else {
+    existing = await db.prepare('SELECT id FROM student_attendances WHERE student_id = ? AND date = ? AND subject_id IS NULL').bind(studentId, dateStr).first();
+  }
+
+  if (existing) {
+    await db.prepare('UPDATE student_attendances SET status = ?, note = ?, recorded_by = ?, recorded_at = CURRENT_TIMESTAMP WHERE id = ?').bind(status, note, user.id, existing.id).run();
+  } else {
+    await db.prepare('INSERT INTO student_attendances (student_id, class_name, subject_id, date, status, note, recorded_by) VALUES (?, ?, ?, ?, ?, ?, ?)').bind(studentId, targetClass, subjectId, dateStr, status, note, user.id).run();
+  }
+
+  return c.json({ success: true, message: 'Status absensi berhasil disimpan.' });
+});
+
+// 3C. POST /api/attendance/bulk-save - Simpan seluruh daftar absensi kelas sekaligus
+app.post('/api/attendance/bulk-save', async (c) => {
+  const user = c.get('user');
+  if (!user || user.role === 'siswa') {
+    return c.json({ success: false, message: 'Akses Ditolak.' }, 403);
+  }
+
+  const db = c.env.DB;
+  let body: any;
+  try {
+    body = await c.req.json();
+  } catch (e) {
+    return c.json({ success: false, message: 'Format payload tidak valid.' }, 400);
+  }
+
+  const targetClass = String(body.class_name || '').trim();
+  const subjectId = body.subject_id ? parseInt(body.subject_id, 10) : null;
+  const dateStr = String(body.date || '').trim() || new Date().toISOString().split('T')[0];
+  const items: any[] = Array.isArray(body.items) ? body.items : [];
+
+  if (!targetClass || items.length === 0) {
+    return c.json({ success: false, message: 'Data absensi kosong.' }, 400);
+  }
+
+  // Hak Akses Guru
+  if (user.role !== 'admin') {
+    if (subjectId) {
+      const assignment = await db.prepare(`
+        SELECT id FROM teacher_subject_assignments 
+        WHERE teacher_id = ? AND subject_id = ? AND (class_name = ? OR class_name = 'SEMUA_KELAS')
+      `).bind(user.id, subjectId, targetClass).first();
+      if (!assignment) return c.json({ success: false, message: 'Akses Ditolak.' }, 403);
+    } else {
+      if (user.homeroom_class !== targetClass) return c.json({ success: false, message: 'Akses Ditolak.' }, 403);
+    }
+  }
+
+  for (const item of items) {
+    const sId = parseInt(item.student_id, 10);
+    const st = ['hadir', 'sakit', 'izin', 'alpa'].includes(item.status) ? item.status : 'hadir';
+    const nt = item.note ? String(item.note).trim() : null;
+
+    if (!isNaN(sId) && sId > 0) {
+      let existing: any = null;
+      if (subjectId) {
+        existing = await db.prepare('SELECT id FROM student_attendances WHERE student_id = ? AND date = ? AND subject_id = ?').bind(sId, dateStr, subjectId).first();
+      } else {
+        existing = await db.prepare('SELECT id FROM student_attendances WHERE student_id = ? AND date = ? AND subject_id IS NULL').bind(sId, dateStr).first();
+      }
+
+      if (existing) {
+        await db.prepare('UPDATE student_attendances SET status = ?, note = ?, recorded_by = ?, recorded_at = CURRENT_TIMESTAMP WHERE id = ?').bind(st, nt, user.id, existing.id).run();
+      } else {
+        await db.prepare('INSERT INTO student_attendances (student_id, class_name, subject_id, date, status, note, recorded_by) VALUES (?, ?, ?, ?, ?, ?, ?)').bind(sId, targetClass, subjectId, dateStr, st, nt, user.id).run();
+      }
+    }
+  }
+
+  return c.json({ success: true, message: `Absensi ${items.length} siswa berhasil disimpan.` });
+});
+
+// 3. GET /api/attendance/today - Ambil data kehadiran hari ini untuk kelas & mapel yang dipilih
+app.get('/api/attendance/today', async (c) => {
+  const user = c.get('user');
+  if (!user || user.role === 'siswa') {
+    return c.json({ success: false, message: 'Akses Ditolak.' }, 403);
+  }
+
+  const db = c.env.DB;
+  const className = c.req.query('class_name') || '';
+  const subjectIdParam = c.req.query('subject_id') || '';
+  const dateStr = c.req.query('date') || new Date().toISOString().split('T')[0];
+
+  let sql = `
+    SELECT a.*, s.name as student_name, s.nisn, s.photo_url, sub.name as subject_name
+    FROM student_attendances a
+    JOIN students s ON a.student_id = s.id
+    LEFT JOIN subjects sub ON a.subject_id = sub.id
+    WHERE a.date = ?
+  `;
+  const params: any[] = [dateStr];
+
+  if (className) {
+    sql += ` AND a.class_name = ?`;
+    params.push(className);
+  }
+
+  if (subjectIdParam) {
+    sql += ` AND a.subject_id = ?`;
+    params.push(parseInt(subjectIdParam, 10));
+  } else {
+    sql += ` AND a.subject_id IS NULL`;
+  }
+
+  // Hak Akses Guru: Hanya kelas binaan (homeroom_class) atau mapel & kelas yang diampu
+  if (user.role !== 'admin') {
+    const homeroomClass = user.homeroom_class || '__NONE__';
+    sql += ` AND (
+      a.class_name = ?
+      OR EXISTS (
+        SELECT 1 FROM teacher_subject_assignments tsa 
+        WHERE tsa.teacher_id = ? 
+          AND tsa.subject_id = a.subject_id 
+          AND (tsa.class_name = a.class_name OR tsa.class_name = 'SEMUA_KELAS')
+      )
+    )`;
+    params.push(homeroomClass, user.id);
+  }
+
+  sql += ` ORDER BY a.recorded_at DESC`;
+
+  const rows = await db.prepare(sql).bind(...params).all();
+  return c.json({ success: true, data: rows.results || [] });
+});
+
+// 4. DELETE /api/attendance/:id - Hapus rekaman absensi
+app.delete('/api/attendance/:id', async (c) => {
+  const user = c.get('user');
+  if (!user || user.role === 'siswa') {
+    return c.json({ success: false, message: 'Akses Ditolak.' }, 403);
+  }
+
+  const db = c.env.DB;
+  const id = parseInt(c.req.param('id'), 10);
+  if (isNaN(id) || id <= 0) {
+    return c.json({ success: false, message: 'ID tidak valid.' }, 400);
+  }
+
+  try {
+    const existing = await db.prepare('SELECT * FROM student_attendances WHERE id = ?').bind(id).first<any>();
+    if (!existing) {
+      return c.json({ success: false, message: 'Data absensi tidak ditemukan.' }, 404);
+    }
+
+    if (user.role !== 'admin' && existing.recorded_by !== user.id) {
+      return c.json({ success: false, message: 'Akses Ditolak: Anda hanya dapat menghapus absensi yang Anda catat sendiri.' }, 403);
+    }
+
+    await db.prepare('DELETE FROM student_attendances WHERE id = ?').bind(id).run();
+    return c.json({ success: true, message: 'Data absensi berhasil dihapus.' });
+  } catch (err: any) {
+    return c.json({ success: false, message: 'Gagal menghapus: ' + (err?.message || err) }, 500);
+  }
+});
+
+// 5. GET /api/attendance/report - Rekap absensi dengan filter rentang tanggal
+app.get('/api/attendance/report', async (c) => {
+  const user = c.get('user');
+  if (!user || user.role === 'siswa') {
+    return c.json({ success: false, message: 'Akses Ditolak.' }, 403);
+  }
+
+  const db = c.env.DB;
+  const startDate = c.req.query('start_date') || new Date().toISOString().split('T')[0];
+  const endDate = c.req.query('end_date') || startDate;
+  const className = c.req.query('class_name') || '';
+  const subjectIdParam = c.req.query('subject_id') || '';
+
+  let sql = `
+    SELECT a.*, s.name as student_name, s.nisn, sub.name as subject_name, 
+           COALESCE(t.full_name, u.id) as recorder_name
+    FROM student_attendances a
+    JOIN students s ON a.student_id = s.id
+    LEFT JOIN subjects sub ON a.subject_id = sub.id
+    LEFT JOIN users u ON a.recorded_by = u.id
+    LEFT JOIN teacher_profiles t ON u.id = t.user_id
+    WHERE a.date >= ? AND a.date <= ?
+  `;
+  const params: any[] = [startDate, endDate];
+
+  if (className) {
+    sql += ` AND a.class_name = ?`;
+    params.push(className);
+  }
+
+  if (subjectIdParam === '__harian__') {
+    sql += ` AND a.subject_id IS NULL`;
+  } else if (subjectIdParam) {
+    sql += ` AND a.subject_id = ?`;
+    params.push(parseInt(subjectIdParam, 10));
+  }
+
+  // Hak Akses Guru: Hanya kelas binaan (homeroom_class) atau mapel & kelas yang diampu
+  if (user.role !== 'admin') {
+    const homeroomClass = user.homeroom_class || '__NONE__';
+    sql += ` AND (
+      a.class_name = ?
+      OR EXISTS (
+        SELECT 1 FROM teacher_subject_assignments tsa 
+        WHERE tsa.teacher_id = ? 
+          AND tsa.subject_id = a.subject_id 
+          AND (tsa.class_name = a.class_name OR tsa.class_name = 'SEMUA_KELAS')
+      )
+    )`;
+    params.push(homeroomClass, user.id);
+  }
+
+  sql += ` ORDER BY a.date DESC, a.class_name ASC, s.name ASC LIMIT 500`;
+
+  const rows = await db.prepare(sql).bind(...params).all();
+  return c.json({ success: true, data: rows.results || [] });
+});
+
+// 5.1 GET /api/attendance/export-excel - Download format resmi TEMPLATE ABSENSI PESERTA DIDIK.xlsx
+app.get('/api/attendance/export-excel', async (c) => {
+  const user = c.get('user');
+  if (!user || user.role === 'siswa') {
+    return c.text('Akses Ditolak.', 403);
+  }
+
+  const db = c.env.DB;
+  const now = new Date();
+  const rawClass = c.req.query('class_name') || user.homeroom_class || '';
+  const month = parseInt(c.req.query('month') || String(now.getMonth() + 1), 10);
+  const year = parseInt(c.req.query('year') || String(now.getFullYear()), 10);
+  const subjectIdParam = c.req.query('subject_id') || '';
+
+  if (!rawClass) {
+    return c.text('Silakan pilih kelas terlebih dahulu.', 400);
+  }
+
+  // Hak Akses Guru: Hanya kelas binaan (homeroom_class) atau mapel & kelas yang diampu
+  if (user.role !== 'admin') {
+    const homeroomClass = user.homeroom_class || '__NONE__';
+    const isHomeroom = homeroomClass.toLowerCase().trim() === rawClass.toLowerCase().trim();
+    let isAssignedSubject = false;
+
+    if (subjectIdParam && subjectIdParam !== '__harian__') {
+      const subId = parseInt(subjectIdParam, 10);
+      const assignment = await db.prepare(`
+        SELECT 1 FROM teacher_subject_assignments 
+        WHERE teacher_id = ? AND subject_id = ? AND (class_name = ? OR class_name = 'SEMUA_KELAS')
+      `).bind(user.id, subId, rawClass).first();
+      if (assignment) isAssignedSubject = true;
+    }
+
+    if (!isHomeroom && !isAssignedSubject) {
+      return c.text('Akses Ditolak: Anda tidak memiliki wewenang untuk kelas atau mata pelajaran ini.', 403);
+    }
+  }
+
+  try {
+    // 1. Ambil data siswa aktif di kelas ini
+    const studentsResult = await db.prepare(`
+      SELECT id, nisn, nipd, name, gender 
+      FROM students 
+      WHERE class_name = ? AND status = 'active'
+      ORDER BY name ASC
+    `).bind(rawClass).all<any>();
+    const students = studentsResult.results || [];
+
+    // 2. Tentukan rentang tanggal bulan tersebut
+    const daysInMonth = new Date(year, month, 0).getDate();
+    const startDate = `${year}-${String(month).padStart(2, '0')}-01`;
+    const endDate = `${year}-${String(month).padStart(2, '0')}-${String(daysInMonth).padStart(2, '0')}`;
+
+    // 3. Ambil rekaman absensi kelas ini pada bulan tersebut
+    let attSql = `
+      SELECT student_id, date, status, note
+      FROM student_attendances
+      WHERE class_name = ? AND date >= ? AND date <= ?
+    `;
+    const attParams: any[] = [rawClass, startDate, endDate];
+
+    let subjectName: string | null = null;
+    if (subjectIdParam && subjectIdParam !== '__harian__') {
+      const subId = parseInt(subjectIdParam, 10);
+      attSql += ` AND subject_id = ?`;
+      attParams.push(subId);
+
+      const subRow = await db.prepare('SELECT name FROM subjects WHERE id = ?').bind(subId).first<any>();
+      if (subRow) subjectName = subRow.name;
+    } else {
+      attSql += ` AND subject_id IS NULL`;
+    }
+
+    const attResult = await db.prepare(attSql).bind(...attParams).all<any>();
+    const attendances = attResult.results || [];
+
+    // 4. Ambil nama dan NIP Guru untuk tanda tangan
+    let teacherName = (user as any).full_name || user.id || '';
+    let teacherNip = '';
+
+    const currentTeacherProfile = await db.prepare(`
+      SELECT full_name, nip_nuptk FROM teacher_profiles WHERE user_id = ?
+    `).bind(user.id).first<any>();
+    if (currentTeacherProfile) {
+      if (currentTeacherProfile.full_name) teacherName = currentTeacherProfile.full_name;
+      if (currentTeacherProfile.nip_nuptk) teacherNip = currentTeacherProfile.nip_nuptk;
+    }
+
+    // Jika mapel umum/harian dan yang mendownload bukan wali kelas (misal Admin), cantumkan wali kelas asli
+    if (!subjectName) {
+      const homeroomProfile = await db.prepare(`
+        SELECT tp.full_name, tp.nip_nuptk 
+        FROM users u 
+        JOIN teacher_profiles tp ON u.id = tp.user_id 
+        WHERE u.homeroom_class = ?
+        LIMIT 1
+      `).bind(rawClass).first<any>();
+      if (homeroomProfile) {
+        teacherName = homeroomProfile.full_name;
+        teacherNip = homeroomProfile.nip_nuptk;
+      }
+    }
+
+    // 5. Cek apakah ada custom template yang diunggah Admin di app_settings
+    const customTplRow = await db.prepare("SELECT value FROM app_settings WHERE key = 'attendance_excel_template_b64'").first<any>();
+    const customTemplateB64 = customTplRow?.value || null;
+
+    // 6. Generate Excel menggunakan template (mempertahankan 100% border & format)
+    const xlsxBytes = generateAttendanceExcel({
+      className: rawClass,
+      month,
+      year,
+      subjectName,
+      teacherName,
+      teacherNip,
+      students,
+      attendances,
+      customTemplateB64
+    });
+
+    const MONTH_NAMES = [
+      'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni',
+      'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'
+    ];
+    const monthName = MONTH_NAMES[month - 1] || `Bulan_${month}`;
+    const cleanClassName = rawClass.replace(/\s+/g, '_');
+    const filename = `Rekap_Absensi_${cleanClassName}_${monthName}_${year}.xlsx`;
+
+    return new Response(xlsxBytes, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'Content-Disposition': `attachment; filename="${filename}"; filename*=UTF-8''${encodeURIComponent(filename)}`
+      }
+    });
+  } catch (err: any) {
+    console.error('Export attendance excel error:', err);
+    return c.text('Gagal mengunduh rekap absensi: ' + (err?.message || err), 500);
+  }
+});
+
+// 5.2 POST /api/admin/attendance-template - Unggah Custom Template Excel Absensi (Admin Only)
+app.post('/api/admin/attendance-template', async (c) => {
+  const user = c.get('user');
+  if (user.role !== 'admin') {
+    return c.json({ success: false, message: 'Akses Ditolak: Hanya Admin.' }, 403);
+  }
+  const db = c.env.DB;
+  try {
+    const body = await c.req.parseBody();
+    const file = body['file'] as any;
+    if (!file || !(file instanceof File)) {
+      return c.json({ success: false, message: 'File template (.xlsx) tidak ditemukan.' }, 400);
+    }
+    if (!file.name.toLowerCase().endsWith('.xlsx')) {
+      return c.json({ success: false, message: 'Hanya file dengan ekstensi .xlsx yang diizinkan.' }, 400);
+    }
+    const arrayBuffer = await file.arrayBuffer();
+    const bytes = new Uint8Array(arrayBuffer);
+    if (bytes.length < 4 || bytes[0] !== 0x50 || bytes[1] !== 0x4B) {
+      return c.json({ success: false, message: 'Format file tidak valid. Pastikan file adalah spreadsheet .xlsx yang valid.' }, 400);
+    }
+
+    let binary = '';
+    const len = bytes.byteLength;
+    for (let i = 0; i < len; i++) {
+      binary += String.fromCharCode(bytes[i]);
+    }
+    const b64 = btoa(binary);
+
+    await db.prepare(`
+      INSERT INTO app_settings (key, value, description, updated_at)
+      VALUES ('attendance_excel_template_b64', ?, 'Custom Template Excel Rekap Absensi Siswa', CURRENT_TIMESTAMP)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
+    `).bind(b64).run();
+
+    await logAudit(db, {
+      userId: user.id,
+      userName: user.full_name || user.username,
+      userRole: user.role,
+      action: 'UPLOAD_ATTENDANCE_TEMPLATE',
+      status: 'SUCCESS',
+      ipAddress: getClientIp(c),
+      userAgent: getUserAgent(c),
+      details: `Admin mengunggah custom template Excel absensi: ${file.name} (${Math.round(bytes.length / 1024)} KB)`
+    });
+
+    return c.json({ success: true, message: 'Template Excel absensi berhasil diperbarui.' });
+  } catch (err: any) {
+    return c.json({ success: false, message: 'Gagal mengunggah template: ' + (err?.message || err) }, 500);
+  }
+});
+
+// 5.3 GET /api/admin/attendance-template - Unduh Template Excel Absensi yang Sedang Aktif
+app.get('/api/admin/attendance-template', async (c) => {
+  const user = c.get('user');
+  if (!user || user.role === 'siswa') {
+    return c.text('Akses Ditolak.', 403);
+  }
+  const db = c.env.DB;
+  const customTplRow = await db.prepare("SELECT value FROM app_settings WHERE key = 'attendance_excel_template_b64'").first<any>();
+  const b64 = (customTplRow?.value && customTplRow.value.length > 100)
+    ? customTplRow.value
+    : DEFAULT_ATTENDANCE_XLSX_B64;
+
+  const binaryStr = atob(b64);
+  const bytes = new Uint8Array(binaryStr.length);
+  for (let i = 0; i < binaryStr.length; i++) {
+    bytes[i] = binaryStr.charCodeAt(i);
+  }
+
+  return new Response(bytes, {
+    status: 200,
+    headers: {
+      'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'Content-Disposition': 'attachment; filename="TEMPLATE_ABSENSI_PESERTA_DIDIK.xlsx"'
+    }
+  });
+});
+
+// 5.4 POST /api/admin/attendance-template/reset - Reset Template ke Bawaan Sistem (Admin Only)
+app.post('/api/admin/attendance-template/reset', async (c) => {
+  const user = c.get('user');
+  if (user.role !== 'admin') {
+    return c.json({ success: false, message: 'Akses Ditolak: Hanya Admin.' }, 403);
+  }
+  const db = c.env.DB;
+  await db.prepare("DELETE FROM app_settings WHERE key = 'attendance_excel_template_b64'").run();
+
+  await logAudit(db, {
+    userId: user.id,
+    userName: user.full_name || user.username,
+    userRole: user.role,
+    action: 'RESET_ATTENDANCE_TEMPLATE',
+    status: 'SUCCESS',
+    ipAddress: getClientIp(c),
+    userAgent: getUserAgent(c),
+    details: 'Admin mereset template Excel absensi kembali ke bawaan sistem'
+  });
+
+  return c.json({ success: true, message: 'Template Excel absensi berhasil dikembalikan ke bawaan resmi sistem.' });
+});
+
+// 6. POST /api/admin/teacher-assignments - Simpan penugasan guru mapel ke kelas (Admin Only)
+app.post('/api/admin/teacher-assignments', async (c) => {
+  const user = c.get('user');
+  if (user.role !== 'admin') {
+    return c.json({ success: false, message: 'Akses Ditolak: Hanya Admin.' }, 403);
+  }
+
+  const db = c.env.DB;
+  const body = await c.req.json();
+  const teacherId = String(body.teacher_id || '').trim();
+  const subjectId = parseInt(body.subject_id, 10);
+  const classes: string[] = Array.isArray(body.classes) ? body.classes : [];
+
+  if (!teacherId || isNaN(subjectId) || classes.length === 0) {
+    return c.json({ success: false, message: 'Semua kolom penugasan wajib diisi.' }, 400);
+  }
+
+  try {
+    for (const cls of classes) {
+      await db.prepare(`
+        INSERT OR IGNORE INTO teacher_subject_assignments (teacher_id, subject_id, class_name)
+        VALUES (?, ?, ?)
+      `).bind(teacherId, subjectId, cls).run();
+    }
+
+    await logAudit(db, {
+      userId: user.id,
+      userName: user.full_name || user.username,
+      userRole: user.role,
+      action: 'TEACHER_SUBJECT_ASSIGNED',
+      status: 'SUCCESS',
+      ipAddress: getClientIp(c),
+      userAgent: getUserAgent(c),
+      details: `Penugasan Guru ${teacherId} untuk Mapel ID ${subjectId} pada kelas [${classes.join(', ')}]`
+    });
+
+    return c.json({ success: true, message: 'Penugasan guru mapel berhasil disimpan.' });
+  } catch (err: any) {
+    return c.json({ success: false, message: 'Gagal menyimpan penugasan: ' + (err?.message || err) }, 500);
+  }
+});
+
+// 7. DELETE /api/admin/teacher-assignments/:id - Hapus penugasan guru mapel (Admin Only)
+app.delete('/api/admin/teacher-assignments/:id', async (c) => {
+  const user = c.get('user');
+  if (user.role !== 'admin') {
+    return c.json({ success: false, message: 'Akses Ditolak: Hanya Admin.' }, 403);
+  }
+
+  const db = c.env.DB;
+  const id = parseInt(c.req.param('id'), 10);
+  if (isNaN(id) || id <= 0) {
+    return c.json({ success: false, message: 'ID tidak valid.' }, 400);
+  }
+
+  try {
+    await db.prepare('DELETE FROM teacher_subject_assignments WHERE id = ?').bind(id).run();
+    return c.json({ success: true, message: 'Penugasan berhasil dihapus.' });
+  } catch (err: any) {
+    return c.json({ success: false, message: 'Gagal menghapus penugasan: ' + (err?.message || err) }, 500);
+  }
+});
+
+// 8. POST /api/admin/subjects - Tambah Mata Pelajaran Baru (Admin Only)
+app.post('/api/admin/subjects', async (c) => {
+  const user = c.get('user');
+  if (user.role !== 'admin') {
+    return c.json({ success: false, message: 'Akses Ditolak: Hanya Admin.' }, 403);
+  }
+
+  const db = c.env.DB;
+  const body = await c.req.json();
+  const code = String(body.code || '').trim().toUpperCase();
+  const name = String(body.name || '').trim();
+  const description = body.description ? String(body.description).trim() : null;
+
+  if (!code || !name) {
+    return c.json({ success: false, message: 'Kode dan Nama Mata Pelajaran wajib diisi.' }, 400);
+  }
+
+  try {
+    await db.prepare(`
+      INSERT INTO subjects (code, name, description)
+      VALUES (?, ?, ?)
+    `).bind(code, name, description).run();
+
+    return c.json({ success: true, message: 'Mata pelajaran berhasil ditambahkan.' });
+  } catch (err: any) {
+    return c.json({ success: false, message: 'Gagal menambah mapel: ' + (err?.message || err) }, 500);
+  }
 });
 
 export default app;

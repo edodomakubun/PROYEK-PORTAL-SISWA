@@ -97,11 +97,12 @@ export function renderPrintCardsPage(
             </div>
 
             <!-- C. QR CODE -->
+            <!-- C. QR CODE IDENTITAS & ABSENSI SISWA -->
             <div class="qr-section">
-              <div class="qr-code-box" data-student-id="${s.id}" data-qrurl="https://portalsiswa.sdinpreslelingluan.com">
+              <div class="qr-code-box" data-student-id="${s.id}" data-qrtext='${JSON.stringify({ id: s.id, name: s.name, class_name: s.class_name })}'>
                 <div class="qr-placeholder">QR</div>
               </div>
-              <div class="qr-url-text">Portal Siswa</div>
+              <div class="qr-url-text">ID: ${s.id} &bull; ${s.class_name || '-'}</div>
             </div>
           </div>
           <div class="card-footer-strip"><div class="strip-line"></div></div>
@@ -466,17 +467,17 @@ export function renderPrintCardsPage(
   <script>
     function renderQRCodes() {
       document.querySelectorAll('.qr-code-box').forEach(function(box) {
-        const url = box.getAttribute('data-qrurl') || 'https://portalsiswa.sdinpreslelingluan.com';
+        const text = box.getAttribute('data-qrtext') || box.getAttribute('data-qrurl') || box.getAttribute('data-student-id') || '';
         box.innerHTML = '';
         if (typeof QRCode !== 'undefined') {
           try {
             new QRCode(box, {
-              text: url,
+              text: text,
               width: 100,
               height: 100,
               colorDark: "#0f172a",
               colorLight: "#ffffff",
-              correctLevel: QRCode.CorrectLevel.H
+              correctLevel: QRCode.CorrectLevel.M
             });
           } catch(e) {
             console.error('QRCode render error:', e);

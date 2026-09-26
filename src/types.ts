@@ -192,6 +192,47 @@ export interface StudentClassHistory {
   student_name?: string | null;
 }
 
+export interface Subject {
+  id: number;
+  code: string;
+  name: string;
+  description?: string | null;
+  created_at?: string;
+}
+
+export interface TeacherSubjectAssignment {
+  id: number;
+  teacher_id: string;
+  subject_id: number;
+  class_name: string;
+  created_at?: string;
+  // Joined fields
+  teacher_name?: string | null;
+  subject_name?: string | null;
+  subject_code?: string | null;
+}
+
+export interface StudentAttendance {
+  id: number;
+  student_id: number;
+  class_name: string;
+  subject_id?: number | null;
+  date: string;
+  status: 'hadir' | 'sakit' | 'izin' | 'alpa';
+  note?: string | null;
+  recorded_by: string;
+  recorded_at?: string;
+  // Joined fields
+  student_name?: string;
+  nipd?: string | null;
+  nisn?: string | null;
+  gender?: string | null;
+  photo_url?: string | null;
+  subject_name?: string | null;
+  recorder_name?: string | null;
+}
+
 export type HonoVariables = {
   user: User;
 };
+

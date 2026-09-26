@@ -975,6 +975,12 @@ export function renderLayout(title: string, user: User, content: string, activeN
                   <p>Mutasi Siswa</p>
                 </a>
               </li>
+              <li class="nav-item">
+                <a href="/attendance" class="nav-link ${activeNav === 'attendance' ? 'active' : ''}">
+                  <i class="nav-icon bi bi-qr-code-scan me-2 text-primary"></i>
+                  <p>Absensi Siswa (QR)</p>
+                </a>
+              </li>
               ` : ''}
               ${isAdmin ? `
               <li class="nav-item">
@@ -1083,6 +1089,12 @@ export function renderLayout(title: string, user: User, content: string, activeN
         <i class="bi ${activeNav === 'students' ? 'bi-people-fill' : 'bi-people'}"></i>
         <span>Data Siswa</span>
       </a>
+      ${(isAdmin || isGuru) ? `
+      <a href="/attendance" class="nav-item-tab ${activeNav === 'attendance' ? 'active' : ''}">
+        <i class="bi ${activeNav === 'attendance' ? 'bi-qr-code-scan' : 'bi-qr-code'} text-primary"></i>
+        <span>Absensi</span>
+      </a>
+      ` : ''}
       ${(isAdmin || isGuru) ? `
       <a href="/priority-students" class="nav-item-tab ${activeNav === 'priority_students' ? 'active' : ''}">
         <i class="bi ${activeNav === 'priority_students' ? 'bi-exclamation-triangle-fill' : 'bi-exclamation-triangle'} text-warning"></i>
