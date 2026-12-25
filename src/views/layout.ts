@@ -1846,45 +1846,6 @@ export function renderLayout(title: string, user: User, content: string, activeN
 
         fetchReviewStats();
         setInterval(fetchReviewStats, 5000);
-
-        // --------------------------------------------------
-        // Client-side Inactivity & Tab Visibility Monitor (20 Min Timeout)
-        // --------------------------------------------------
-        (function() {
-          const TIMEOUT_MS = 20 * 60 * 1000; // 20 Menit = 1.200.000 ms
-          let inactivityTimer = null;
-          let lastInteractionTime = Date.now();
-
-          function triggerAutoLogout() {
-            const msg = encodeURIComponent('Sesi Anda telah berakhir karena tidak aktif selama 20 menit.');
-            window.location.href = '/logout?flash=' + msg;
-          }
-
-          function resetInactivityTimer() {
-            lastInteractionTime = Date.now();
-            if (inactivityTimer) clearTimeout(inactivityTimer);
-            inactivityTimer = setTimeout(triggerAutoLogout, TIMEOUT_MS);
-          }
-
-          // Reset timer saat pengguna melakukan interaksi fisik
-          ['mousemove', 'keydown', 'click', 'scroll', 'touchstart'].forEach(function(evt) {
-            window.addEventListener(evt, resetInactivityTimer, { passive: true });
-          });
-
-          // Cek durasi inaktivitas saat tab browser dibuka kembali
-          document.addEventListener('visibilitychange', function() {
-            if (document.visibilityState === 'visible') {
-              const elapsed = Date.now() - lastInteractionTime;
-              if (elapsed >= TIMEOUT_MS) {
-                triggerAutoLogout();
-              } else {
-                resetInactivityTimer();
-              }
-            }
-          });
-
-          resetInactivityTimer();
-        })();
       })();
     </script>
   

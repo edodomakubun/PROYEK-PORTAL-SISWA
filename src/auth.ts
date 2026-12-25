@@ -262,17 +262,11 @@ export async function loginUser(c: Context<{ Bindings: Env; Variables: HonoVaria
     ipAddress: ip
   });
 
-  // Set session cookie (20 Menit = 1200 detik)
-  const sessionUser = {
-    ...userObj,
-    last_active: Date.now()
-  };
-
-  setCookie(c, COOKIE_NAME, safeBase64Encode(JSON.stringify(sessionUser)), {
+  setCookie(c, COOKIE_NAME, safeBase64Encode(JSON.stringify(userObj)), {
     path: '/',
     httpOnly: true,
     secure: false,
-    maxAge: 1200
+    maxAge: 60 * 60 * 24 * 7
   });
 
   return userObj;
@@ -284,13 +278,6 @@ export function getCurrentUser(c: Context<{ Bindings: Env; Variables: HonoVariab
   try {
     const raw = safeBase64Decode(cookie);
     const data = JSON.parse(raw);
-
-    // Cek batas waktu inaktivitas (20 Menit = 1.200.000 ms)
-    const now = Date.now();
-    const lastActive = data.last_active || 0;
-    if (lastActive > 0 && (now - lastActive > 20 * 60 * 1000)) {
-      return null; // Expired / Inactive for > 20 minutes
-    }
 
     return {
       id: data.id,
@@ -332,22 +319,8 @@ export async function authMiddleware(c: Context<{ Bindings: Env; Variables: Hono
   const user = getCurrentUser(c);
   if (!user) {
     deleteCookie(c, COOKIE_NAME, { path: '/' });
-    const flashMsg = encodeURIComponent('Sesi Anda telah berakhir karena tidak aktif selama 20 menit.');
-    return c.redirect(`/login?flash=${flashMsg}`);
+    return c.redirect('/login');
   }
-
-  // Sliding Session: Perbarui cookie last_active & atur ulang maxAge ke 20 menit (1200 detik)
-  const updatedSession = {
-    ...user,
-    last_active: Date.now()
-  };
-
-  setCookie(c, COOKIE_NAME, safeBase64Encode(JSON.stringify(updatedSession)), {
-    path: '/',
-    httpOnly: true,
-    secure: false,
-    maxAge: 1200
-  });
 
   c.set('user', user);
   await next();
