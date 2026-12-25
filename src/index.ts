@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { AuditLog, Env, HonoVariables, MasterClass, OnlineUser, PriorityStudent, Student, StudentAttendance, StudentClassHistory, StudentDocument, StudentMutation, Subject, TeacherSubjectAssignment, User } from './types';
-import { authMiddleware, getClientIp, getCurrentUser, getUserAgent, logAudit, loginUser, loginUserBySso, logoutUser, updateActiveSession, hashPin } from './auth';
+import { authMiddleware, getClientIp, getCurrentUser, getUserAgent, logAudit, loginUser, logoutUser, updateActiveSession, hashPin } from './auth';
 import { renderAuditLogPage, renderDashboardPage, renderImportPage, renderLayout, renderLoginPage, renderStudentDetailPage, renderStudentListPage, renderSetupAccountsPage, renderAdminSettingsPage, renderPrintCardsPage, renderForgotPasswordPage, renderPriorityStudentsPage, renderMutationsPage, renderPromotionPage, renderGraduatedStudentsPage, renderGraduatedStudentDetailPage, renderDocumentReviewPage, renderDocumentSubmissionsPage, renderHomeroomManagementPage, renderGuidePage, renderErrorPage, renderSKMutasiPrintPage, renderAttendancePage } from './views/templates';
 import { getDefaultSKMutasiArrayBuffer } from './sk-template-default';
 import { generateAttendanceExcel } from './attendance-excel';
@@ -137,27 +137,6 @@ app.get('/logout', async (c) => {
     return c.redirect(`/login?flash=${encodeURIComponent(flash)}`);
   }
   return c.redirect('/login');
-});
-
-// SSO Callback / Direct Auth Endpoint (Unprotected)
-app.post('/api/auth/sso-callback', async (c) => {
-  try {
-    const body = await c.req.json();
-    const ssoUser = body.ssoUser;
-    if (!ssoUser) {
-      return c.json({ success: false, error: 'Data profil SSO tidak ditemukan.' }, 400);
-    }
-
-    const user = await loginUserBySso(c, ssoUser);
-    if (!user) {
-      return c.json({ success: false, error: 'Gagal mengautentikasi akun SSO di Portal Siswa.' }, 401);
-    }
-
-    return c.json({ success: true, redirect: '/dashboard', user });
-  } catch (err: any) {
-    console.error('SSO Callback error:', err);
-    return c.json({ success: false, error: err.message || 'Terjadi kesalahan pada server.' }, 500);
-  }
 });
 
 // Protected routes middleware

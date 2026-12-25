@@ -17,7 +17,6 @@ export function renderLoginPage(errorMsg: string = ''): string {
   <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🎓</text></svg>">
   
   <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
-  <script src="https://sdinpres-sso.pages.dev/sso-client.js"></script>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet"/>
   <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&display=swap" rel="stylesheet"/>
   <style>
@@ -73,15 +72,6 @@ export function renderLoginPage(errorMsg: string = ''): string {
           <p class="text-slate-500 text-xs lg:text-sm">Pilih role dan masukkan kredensial Anda.</p>
         </div>
 
-        <!-- SSO Verification Status Card (Hidden by default, shown when verifying SSO) -->
-        <div id="sso-status-card" class="hidden bg-gradient-to-r from-indigo-50 to-blue-50 border border-indigo-200 text-indigo-900 p-3.5 rounded-xl text-xs sm:text-sm flex items-center gap-3 shadow-sm">
-          <div class="w-5 h-5 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin flex-shrink-0"></div>
-          <div class="flex-grow">
-            <p class="font-bold text-indigo-950">Memverifikasi Akun SSO Terpadu...</p>
-            <p class="text-[11px] text-indigo-700">Selamat datang, <span id="nama-pengguna" class="font-semibold text-indigo-900"></span> <span id="role-badge" class="ml-1 px-1.5 py-0.5 rounded bg-indigo-200/70 text-[10px] font-bold text-indigo-800" id="role-pengguna"></span></p>
-          </div>
-        </div>
-
         <!-- Role Switcher (Android App Segmented Control style) -->
         <div class="bg-slate-100 p-1 rounded-xl flex gap-1 border border-slate-200 shadow-inner" role="tablist">
           <button type="button" class="flex-1 py-2.5 px-3 rounded-lg text-xs sm:text-sm font-semibold transition-all duration-200 bg-indigo-600 text-white shadow-sm" id="tab-siswa" onclick="switchRole('siswa')">
@@ -135,27 +125,6 @@ export function renderLoginPage(errorMsg: string = ''): string {
             <span class="material-symbols-outlined text-xl">login</span>
           </button>
         </form>
-
-        <!-- Divider 'atau' -->
-        <div class="relative flex items-center my-0.5">
-          <div class="flex-grow border-t border-slate-200"></div>
-          <span class="flex-shrink mx-3 text-[11px] font-bold text-slate-400 uppercase tracking-wider">atau</span>
-          <div class="flex-grow border-t border-slate-200"></div>
-        </div>
-
-        <!-- Tombol Login SSO Terpadu -->
-        <button type="button" id="btn-sso" onclick="loginDenganSSO()" class="w-full bg-slate-900 hover:bg-slate-800 active:scale-[0.99] text-white font-bold py-3 px-4 rounded-xl shadow-md hover:shadow-lg transition-all flex items-center justify-between text-sm border border-slate-800 group cursor-pointer">
-          <div class="flex items-center gap-2.5">
-            <div class="w-7 h-7 rounded-lg bg-amber-400/20 text-amber-400 flex items-center justify-center border border-amber-400/30">
-              <span class="material-symbols-outlined text-base">verified_user</span>
-            </div>
-            <div class="flex flex-col text-left">
-              <span class="text-xs sm:text-sm font-bold tracking-tight text-white group-hover:text-indigo-200 transition-colors">Masuk dengan SSO Terpadu</span>
-              <span class="text-[10px] text-slate-300 font-normal">Satu akun untuk seluruh portal sekolah</span>
-            </div>
-          </div>
-          <span class="material-symbols-outlined text-slate-400 group-hover:text-white group-hover:translate-x-0.5 transition-all text-lg">arrow_forward</span>
-        </button>
 
       </div>
 
@@ -228,109 +197,6 @@ export function renderLoginPage(errorMsg: string = ''): string {
       window.location.href = '/forgot-password?id=' + encodeURIComponent(username);
     });
 
-    // ----------------------------------------------------
-    // SSO TERPADU INTEGRATION LOGIC
-    // ----------------------------------------------------
-
-    // 1. Fungsi Tombol Login SSO
-    async function loginDenganSSO() {
-      const btnSso = document.getElementById('btn-sso');
-      if (btnSso) {
-        btnSso.disabled = true;
-        btnSso.classList.add('opacity-75', 'cursor-wait');
-      }
-
-      if (!window.SDINPRESSSO) {
-        alert('Modul SSO Client belum siap atau koneksi terputus. Silakan muat ulang halaman.');
-        if (btnSso) {
-          btnSso.disabled = false;
-          btnSso.classList.remove('opacity-75', 'cursor-wait');
-        }
-        return;
-      }
-
-      try {
-        // Periksa apakah user sudah memiliki sesi aktif di SSO
-        const ssoRes = await window.SDINPRESSSO.getUser();
-        if (ssoRes && ssoRes.authenticated && ssoRes.user) {
-          await syncSsoUserToPortal(ssoRes.user);
-        } else {
-          // Redirect ke halaman login SSO jika belum aktif
-          window.SDINPRESSSO.redirectToLogin();
-        }
-      } catch (err) {
-        console.warn('[SSO] Redirecting to SSO Login:', err);
-        window.SDINPRESSSO.redirectToLogin();
-      }
-    }
-
-    // 2. Sinkronisasi Akun SSO ke Sesi Portal Siswa
-    async function syncSsoUserToPortal(user) {
-      const statusCard = document.getElementById('sso-status-card');
-      const namaEl = document.getElementById('nama-pengguna');
-      const roleEl = document.getElementById('role-pengguna');
-
-      if (statusCard) statusCard.classList.remove('hidden');
-      if (namaEl) namaEl.textContent = user.full_name || user.name || user.username || 'Pengguna';
-      if (roleEl) roleEl.textContent = (user.role || 'GURU').toUpperCase();
-
-      try {
-        const res = await fetch('/api/auth/sso-callback', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            ssoUser: user,
-            token: window.SDINPRESSSO.getToken()
-          })
-        });
-
-        const data = await res.json();
-        if (data.success) {
-          window.location.href = data.redirect || '/dashboard';
-        } else {
-          if (statusCard) statusCard.classList.add('hidden');
-          alert(data.error || 'Gagal menyinkronkan akun SSO ke Portal Siswa.');
-          const btnSso = document.getElementById('btn-sso');
-          if (btnSso) {
-            btnSso.disabled = false;
-            btnSso.classList.remove('opacity-75', 'cursor-wait');
-          }
-        }
-      } catch (e) {
-        console.error('SSO Sync Error:', e);
-        if (statusCard) statusCard.classList.add('hidden');
-        alert('Terjadi kesalahan komunikasi saat menghubungkan akun SSO.');
-        const btnSso = document.getElementById('btn-sso');
-        if (btnSso) {
-          btnSso.disabled = false;
-          btnSso.classList.remove('opacity-75', 'cursor-wait');
-        }
-      }
-    }
-
-    // 3. Auto-check status login SSO saat halaman dimuat
-    document.addEventListener('DOMContentLoaded', async () => {
-      if (window.SDINPRESSSO) {
-        try {
-          const ssoData = await window.SDINPRESSSO.getUser();
-          if (ssoData && ssoData.authenticated && ssoData.user) {
-            console.log("Selamat datang:", ssoData.user.full_name || ssoData.user.username);
-            await syncSsoUserToPortal(ssoData.user);
-          }
-        } catch (e) {
-          console.warn('[SSO Auto-check] Not active or unauthenticated');
-        }
-      }
-    });
-
-    // 4. Fungsi untuk tombol Logout
-    function tombolKeluar() {
-      if (window.SDINPRESSSO) {
-        window.SDINPRESSSO.logout();
-      } else {
-        window.location.href = '/logout';
-      }
-    }
   </script>
 
 </body>
